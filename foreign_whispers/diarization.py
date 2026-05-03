@@ -43,3 +43,47 @@ def diarize_audio(audio_path: str, hf_token: str | None = None) -> list[dict]:
     except Exception as exc:
         logger.warning("Diarization failed for %s: %s", audio_path, exc)
         return []
+
+def assign_speakers(
+    segments: list[dict],
+    diarization: list[dict],
+) -> list[dict]:
+    """Assign a speaker label to each transcription segment.
+    For each segment, finds the diarization interval with the greatest
+    temporal overlap and copies its speaker label. If diarization is
+    empty, all segments default to ``SPEAKER_00``.
+    Args:
+        segments: Whisper-style ``[{id, start, end, text, ...}]``.
+        diarization: pyannote-style ``[{start_s, end_s, speaker}]``.
+    Returns:
+        New list of segment dicts, each with an added ``speaker`` key.
+        Original list is not mutated.
+    """
+    labeled_segments = []
+    
+    for segment in segments:
+        # 1. Create a copy of the segment dict (do not mutate the original input)
+        new_segment = segment.copy()
+        
+        best_speaker = "SPEAKER_00"
+        max_overlap = 0.0
+        
+        seg_start = segment.get("start", 0.0)
+        seg_end = segment.get("end", 0.0)
+        
+        # 2 & 3. Compute overlap with every diarization interval and find the max
+        for diar in diarization:
+            diar_start = diar.get("start_s", 0.0)
+            diar_end = diar.get("end_s", 0.0)
+            
+            overlap = max(0, min(seg_end, diar_end) - max(seg_start, diar_start))
+            
+            if overlap > max_overlap:
+                max_overlap = overlap
+                best_speaker = diar.get("speaker", "SPEAKER_00")
+                
+        # 4. Assign the best speaker (defaults to SPEAKER_00 if no overlap found)
+        new_segment["speaker"] = best_speaker
+        labeled_segments.append(new_segment)
+        
+    return labeled_segments
