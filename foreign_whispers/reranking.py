@@ -7,6 +7,8 @@ SegmentMetrics.  The translation re-ranking function is a **student assignment**
 
 import dataclasses
 import logging
+import re
+from foreign_whispers.alignment import _estimate_duration
 
 logger = logging.getLogger(__name__)
 
@@ -157,10 +159,109 @@ def get_shorter_translations(
     Returns:
         Empty list (stub).  Implement to return ``TranslationCandidate`` items.
     """
+    target_chars = int(target_duration_s * 15.0)
     logger.info(
-        "get_shorter_translations called for %.1fs budget (%d chars baseline) — "
+        "get_shorter_translations called for %.1fs budget (%d chars target). Baseline is %d chars. — "
         "returning empty list (student assignment stub).",
         target_duration_s,
+        target_chars,
         len(baseline_es),
     )
-    return []
+    candidates = []
+    
+    # Candidate 1: The baseline itself (always include it as a fallback)
+    candidates.append(
+        TranslationCandidate(
+            text=baseline_es,
+            char_count=len(baseline_es),
+            brevity_rationale="Baseline translation"
+        )
+    )
+    
+    # Approach 1: Rule-based shortening
+    # Common Spanish contractions, synonyms, and filler word removal
+    replacements = {
+        r"(?i)\ben este momento\b": "ahora",
+        r"(?i)\bpor supuesto\b": "claro",
+        r"(?i)\bde acuerdo\b": "vale",
+        r"(?i)\bcon el fin de\b": "para",
+        r"(?i)\ba pesar de que\b": "aunque",
+        r"(?i)\byo creo que\b": "creo que",
+        r"(?i)\byo pienso que\b": "pienso que",
+        r"(?i)\bpor el momento\b": "ahora",
+        r"(?i)\bde manera que\b": "así que",
+        r"(?i)\ben realidad\b": "realmente",
+        r"(?i)\bsin embargo\b": "pero",
+        r"(?i)\bpor lo tanto\b": "así que",
+        r"(?i)\bmuchas gracias\b": "gracias",
+        r"(?i)\bun poco de\b": "algo de",
+        r"(?i)\ba través de\b": "por",
+        r"(?i)\bcon respecto a\b": "sobre",
+        
+        # Remove common sentence-starting filler words
+        r"(?i)^bueno[, \s]+": "",
+        r"(?i)^pues[, \s]+": "",
+        r"(?i)^eh[, \s]+": "",
+        r"(?i)^ah[, \s]+": "",
+    }
+    
+    shortened_es = baseline_es
+    applied_rules = []
+    
+    # Apply all regex replacement rules
+    for pattern, replacement in replacements.items():
+        new_text = re.sub(pattern, replacement, shortened_es)
+        if new_text != shortened_es:
+            # Keep a log of what we changed for the rationale
+            clean_pattern = pattern.replace("(?i)", "").replace(r"\b", "").replace("^", "")
+            applied_rules.append(f"'{clean_pattern}' -> '{replacement}'")
+            shortened_es = new_text
+            
+    # Clean up any accidental double spaces that might have been created
+    shortened_es = re.sub(r"\s+", " ", shortened_es).strip()
+    
+    # If the rule-based approach successfully made the text shorter, add it as a new candidate
+    if shortened_es != baseline_es:
+        # Re-capitalize the first letter in case we stripped a starting filler word
+        if shortened_es:
+            shortened_es = shortened_es[0].upper() + shortened_es[1:]
+            
+        candidates.append(
+            TranslationCandidate(
+                text=shortened_es,
+                char_count=len(shortened_es),
+                brevity_rationale="Rule-based: " + ", ".join(applied_rules)
+            )
+        )
+        
+    # Approach 2: Heavy Truncation (Fallback)
+    # If the budget is extremely tight, mathematically truncate the baseline
+    max_safe_chars = int((target_duration_s - 0.35) / 0.22 * 4.5) if target_duration_s > 0.35 else int(target_duration_s * 15)
+    
+    if len(baseline_es) > max_safe_chars > 0:
+        truncated_es = baseline_es[:max_safe_chars].rsplit(' ', 1)[0] + "..."
+        candidates.append(
+            TranslationCandidate(
+                text=truncated_es,
+                char_count=len(truncated_es),
+                brevity_rationale=f"Heavy truncation to {max_safe_chars} chars"
+            )
+        )
+    # Approach 3: Duration-Aware Re-ranking
+    def _score_candidate(c: TranslationCandidate) -> float:
+        pred_dur = _estimate_duration(c.text)
+        duration_penalty = (pred_dur - target_duration_s) ** 2
+        semantic_distance = abs(len(baseline_es) - len(c.text))
+        return duration_penalty + (0.05 * semantic_distance)
+    # Sort candidates by the lowest loss score
+    candidates.sort(key=_score_candidate)
+    
+    best = candidates[0]
+    logger.info(
+        "Best candidate is '%s' (Score: %.2f, Rationale: %s)",
+        best.text,
+        _score_candidate(best),
+        best.brevity_rationale
+    )
+    
+    return candidates

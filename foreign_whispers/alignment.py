@@ -37,8 +37,19 @@ _SYLLABLE_RATE = 4.5  # syllables per second for Romance languages
 
 
 def _estimate_duration(text: str) -> float:
-    """Estimate TTS duration in seconds using a syllable-rate heuristic."""
-    return _count_syllables(text) / _SYLLABLE_RATE
+    """Estimate TTS duration in seconds using a linear regression model.
+    
+    The regression model equation is: duration = intercept + (coef * syllables)
+    - intercept: The constant overhead/silence padding added by the TTS engine
+    - coef: The time (in seconds) it takes to speak a single syllable
+    """
+    syllables = _count_syllables(text)
+    
+    # Baseline coefficients for Spanish TTS:
+    intercept = 0.35  # ~350ms of constant padding/overhead per audio clip
+    coef = 0.22       # ~220ms per spoken syllable
+    
+    return intercept + (coef * syllables)
 
 
 @dataclasses.dataclass
@@ -298,3 +309,126 @@ def global_align(
         cumulative_drift += gap_shift
 
     return aligned
+
+def global_align_dp(
+    metrics:         list[SegmentMetrics],
+    silence_regions: list[dict],
+    max_stretch:     float = 1.4,
+    beam_width:      int = 10,
+) -> list[AlignedSegment]:
+    """Beam search optimizer to balance time-stretching vs timeline drift.
+    
+    Beats the greedy scheduler by:
+    1. Looking ahead (via beam paths) to see if a gap shift ruins future segments.
+    2. Reclaiming drift during natural silence gaps.
+    3. Strictly penalizing spillovers that overwrite non-silence (e.g. background noise).
+    """
+    
+    def _silence_after(end_s: float) -> float:
+        for r in silence_regions:
+            if r.get("label") == "silence" and r["start_s"] >= end_s - 0.1:
+                return r["end_s"] - r["start_s"]
+        return 0.0
+
+    @dataclasses.dataclass
+    class BeamState:
+        cost: float
+        prev_end: float
+        path: list[AlignedSegment]
+
+    # Initial state (cost=0, timeline at 0s)
+    beam = [BeamState(cost=0.0, prev_end=0.0, path=[])]
+
+    for m in metrics:
+        next_beam = []
+        available_gap = _silence_after(m.source_end)
+        
+        # Propose various stretch factors
+        stretch_candidates = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5]
+        
+        # Add the exact mathematical stretch needed to fit the window perfectly
+        perfect_stretch = m.predicted_tts_s / m.source_duration_s if m.source_duration_s > 0 else 1.0
+        if 1.0 < perfect_stretch < 2.0:
+            stretch_candidates.append(perfect_stretch)
+            
+        stretch_candidates = sorted(list(set(stretch_candidates)))
+
+        for state in beam:
+            for s in stretch_candidates:
+                # If the audio fits naturally, don't force a time-stretch
+                if m.predicted_tts_s <= m.source_duration_s and s > 1.0:
+                    continue
+                    
+                allocated_dur = m.predicted_tts_s / s
+                
+                # We can't overlap with the previous segment, but we CAN catch up 
+                # to the original start time if we've fallen behind!
+                sched_start = max(m.source_start, state.prev_end)
+                sched_end = sched_start + allocated_dur
+                
+                drift = sched_start - m.source_start
+                spillover = max(0.0, sched_end - m.source_end)
+
+                # --- Cost Function ---
+                # 1. Penalize drift (we want audio to match the video lip-sync)
+                cost_drift = (drift ** 2) * 10.0
+                
+                # 2. Penalize stretching (stretching ruins audio quality)
+                cost_stretch = (max(0, s - 1.05) ** 2) * 50.0
+                if s > max_stretch:
+                    cost_stretch += 200.0  # Massive penalty for severe stretch
+                    
+                # 3. Penalize overlapping with non-silence (e.g. music/explosions)
+                cost_overlap = 0.0
+                if spillover > available_gap:
+                    cost_overlap = (spillover - available_gap) * 1000.0
+
+                total_cost = state.cost + cost_drift + cost_stretch + cost_overlap
+
+                # Determine the nominal action for reporting metrics
+                action = AlignAction.ACCEPT
+                if s > max_stretch:
+                    action = AlignAction.REQUEST_SHORTER
+                elif s > 1.1:
+                    action = AlignAction.MILD_STRETCH
+                elif drift > 0.1 or spillover > 0:
+                    action = AlignAction.GAP_SHIFT
+
+                gap_shift = max(0.0, sched_end - (sched_start + m.source_duration_s))
+
+                seg = AlignedSegment(
+                    index=m.index,
+                    original_start=m.source_start,
+                    original_end=m.source_end,
+                    scheduled_start=sched_start,
+                    scheduled_end=sched_end,
+                    text=m.translated_text,
+                    action=action,
+                    gap_shift_s=gap_shift,
+                    stretch_factor=s,
+                )
+                
+                next_beam.append(BeamState(
+                    cost=total_cost,
+                    prev_end=sched_end,
+                    path=state.path + [seg]
+                ))
+                
+        # Prune the beam: Keep only the best `beam_width` paths
+        next_beam.sort(key=lambda x: x.cost)
+        unique_beam = []
+        seen_ends = set()
+        
+        for state in next_beam:
+            # Rounding ensures we keep diverse paths, not 10 identical paths off by 0.01s
+            rounded_end = round(state.prev_end, 2)
+            if rounded_end not in seen_ends:
+                seen_ends.add(rounded_end)
+                unique_beam.append(state)
+                if len(unique_beam) >= beam_width:
+                    break
+                    
+        beam = unique_beam
+
+    # Return the path of the lowest-cost beam
+    return beam[0].path if beam else []
