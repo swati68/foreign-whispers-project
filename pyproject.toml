@@ -5,8 +5,8 @@ description = "Foreign Whispers: YouTube video dubbing pipeline (download, trans
 license = { text = "LicenseRef-AGPL-3.0-only-with-Commons-Clause" }
 requires-python = ">=3.11,<3.12"
 dependencies = [
-    "torch>=2.0",
-    "torchaudio>=2.0",
+    "torch>=2.8,<2.9",
+    "torchaudio>=2.8,<2.9",
     "TTS>=0.22.0",
     "yt-dlp",
     "youtube-transcript-api",
@@ -26,6 +26,7 @@ dependencies = [
     "setuptools<81",
     "pyyaml>=6.0.3",
     "logfire",
+    "ipykernel",
 ]
 
 [dependency-groups]
@@ -37,7 +38,7 @@ dev = [
 alignment = [
     "logfire",
     "silero-vad",
-    "pyannote.audio",
+    "pyannote.audio>=3.1",
 ]
 
 [tool.uv]
@@ -59,6 +60,7 @@ explicit = true
 torch = { index = "pytorch-cu128" }
 torchaudio = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
+lightning = { path = "./lightning_dummy" } 
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

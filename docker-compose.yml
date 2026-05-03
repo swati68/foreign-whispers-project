@@ -54,6 +54,7 @@ services:
   # and TTS containers above via HTTP.
   api:
     container_name: foreign-whispers-api
+    env_file: [ ".env" ]
     profiles: [nvidia, cpu]
     build:
       context: .
@@ -67,6 +68,7 @@ services:
     environment:
       - CHATTERBOX_API_URL=http://localhost:8020
       - FW_WHISPER_MODEL=base
+      - TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
     volumes:
       - ./pipeline_data:/app/pipeline_data
       - ./foreign_whispers:/app/foreign_whispers
