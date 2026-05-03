@@ -4,7 +4,7 @@ import asyncio
 import functools
 import json
 import pathlib
-
+from foreign_whispers.voice_resolution import resolve_speaker_wav
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
@@ -27,12 +27,14 @@ async def tts_endpoint(
     request: Request,
     config: str = Query(..., pattern=r"^c-[0-9a-f]{7}$"),
     alignment: bool = Query(False),
+    speaker_wav: str = Query(None, description="Reference voice WAV path"),
 ):
-    """Generate TTS audio for a translated transcript.
-
-    *config* is an opaque directory name for caching.
-    *alignment* enables temporal alignment (clamped stretch).
-    """
+    """Generate TTS audio for a translated transcript."""
+    
+    # --- ADD THIS RESOLUTION LOGIC ---
+    if speaker_wav is None:
+        speaker_wav = resolve_speaker_wav(settings.speakers_dir, "es")
+        
     trans_dir = settings.translations_dir
     audio_dir = settings.tts_audio_dir / config
     audio_dir.mkdir(parents=True, exist_ok=True)
@@ -58,7 +60,7 @@ async def tts_endpoint(
     source_path = str(trans_dir / f"{title}.json")
 
     await _run_in_threadpool(
-        None, svc.text_file_to_speech, source_path, str(audio_dir), alignment=alignment
+        None, svc.text_file_to_speech, source_path, str(audio_dir), alignment=alignment, speaker_wav=speaker_wav
     )
 
     return {
