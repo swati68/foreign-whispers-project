@@ -98,11 +98,15 @@ class ChatterboxClient:
             )
             return self._synthesize_default(text)
 
+        import uuid
+        unique_name = f"{uuid.uuid4().hex[:8]}_{wav_path.name}"
+
         with open(wav_path, "rb") as f:
             resp = requests.post(
                 f"{self.base_url}/v1/audio/speech/upload",
                 data={"input": text, "response_format": "wav"},
-                files={"voice_file": (wav_path.name, f, "audio/wav")},
+                files={"voice_file": (unique_name, f, "audio/wav")},
+                #files={"voice_file": (wav_path.name, f, "audio/wav")},
                 timeout=(5, 60),
             )
         resp.raise_for_status()
@@ -201,8 +205,10 @@ def _synthesize_raw(tts_engine, text: str, wav_path: str, speaker_wav: str = Non
     if not text or not text.strip():
         return None
     try:
-        # Pass the speaker_wav parameter here!
-        tts_engine.tts_to_file(text=text, file_path=wav_path, speaker_wav=speaker_wav)
+        if speaker_wav:
+            tts_engine.tts_to_file(text=text, file_path=wav_path, speaker_wav=speaker_wav)
+        else:
+            tts_engine.tts_to_file(text=text, file_path=wav_path)
         return pathlib.Path(wav_path).read_bytes()
     except Exception as exc:
         print(f"[tts] TTS failed for segment ({exc}), using silence")
@@ -306,12 +312,12 @@ def _build_alignment(en_transcript: dict, es_transcript: dict) -> tuple:
     Returns ([], {}) if the alignment library is unavailable or fails.
     """
     try:
-        from foreign_whispers.alignment import compute_segment_metrics, global_align
+        from foreign_whispers.alignment import compute_segment_metrics, global_align_dp
     except ImportError:
         return [], {}
     try:
         metrics = compute_segment_metrics(en_transcript, es_transcript)
-        aligned = global_align(metrics, silence_regions=[])
+        aligned = global_align_dp(metrics, silence_regions=[])
         return metrics, {seg.index: seg for seg in aligned}
     except Exception as exc:
         print(f"[tts] alignment failed ({exc}), proceeding without alignment")
@@ -396,7 +402,7 @@ def _compute_speech_offset(source_path: str) -> float:
     return yt_start - whisper_start
 
 
-def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=None, speaker_wav=None):
+def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=None, speaker_wav=None, voice_map=None):
     """Read translated JSON with segment timestamps and produce a time-aligned WAV.
 
     Each segment is individually synthesized and time-stretched to match its
@@ -465,6 +471,7 @@ def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=
             "target_sec": target_sec,
             "stretch_factor": stretch_factor,
             "aligned_seg": aligned_seg,
+            "speaker": seg.get("speaker", "SPEAKER_00"),
         })
 
     # ── Phase 1: GPU synthesis (concurrent) ───────────────────────────
@@ -476,13 +483,16 @@ def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=
     raw_wav_map: dict[int, bytes | None] = {}
 
     with tempfile.TemporaryDirectory() as synth_dir:
-        def _do_synth(idx: int, text: str) -> tuple[int, bytes | None]:
+        def _do_synth(idx: int, text: str, spk: str) -> tuple[int, bytes | None]:
             wav_path = str(pathlib.Path(synth_dir) / f"seg_{idx}.wav")
-            return idx, _synthesize_raw(engine, text, wav_path, speaker_wav=speaker_wav)
+            seg_speaker_wav = speaker_wav
+            if voice_map and spk in voice_map:
+                seg_speaker_wav = voice_map[spk]
+            return idx, _synthesize_raw(engine, text, wav_path, speaker_wav=seg_speaker_wav)
 
         with ThreadPoolExecutor(max_workers=_TTS_WORKERS) as pool:
             futures = {
-                pool.submit(_do_synth, m["index"], m["text"]): m["index"]
+                pool.submit(_do_synth, m["index"], m["text"], m["speaker"]): m["index"]
                 for m in seg_metas
             }
             for fut in as_completed(futures):

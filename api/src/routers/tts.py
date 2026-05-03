@@ -4,13 +4,15 @@ import asyncio
 import functools
 import json
 import pathlib
-from foreign_whispers.voice_resolution import resolve_speaker_wav
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from api.src.core.config import settings
 from api.src.core.dependencies import resolve_title
 from api.src.services.tts_service import TTSService
+from api.src.services.tts_engine import _get_tts_engine
+from foreign_whispers.voice_resolution import resolve_speaker_wav
 
 router = APIRouter(prefix="/api")
 
@@ -29,20 +31,16 @@ async def tts_endpoint(
     alignment: bool = Query(False),
     speaker_wav: str = Query(None, description="Reference voice WAV path"),
 ):
-    """Generate TTS audio for a translated transcript."""
-    
-    # --- ADD THIS RESOLUTION LOGIC ---
+    """Generate TTS audio for a translated transcript.
+
+    *config* is an opaque directory name for caching.
+    *alignment* enables temporal alignment (clamped stretch).
+    """
     if speaker_wav is None:
         speaker_wav = resolve_speaker_wav(settings.speakers_dir, "es")
-        
     trans_dir = settings.translations_dir
     audio_dir = settings.tts_audio_dir / config
     audio_dir.mkdir(parents=True, exist_ok=True)
-
-    svc = TTSService(
-        ui_dir=settings.data_dir,
-        tts_engine=None,
-    )
 
     title = resolve_title(video_id)
     if title is None:
@@ -56,11 +54,25 @@ async def tts_endpoint(
             "audio_path": str(wav_path),
             "config": config,
         }
+    svc = TTSService(
+        ui_dir=settings.data_dir,
+        tts_engine=_get_tts_engine(),
+    )
 
     source_path = str(trans_dir / f"{title}.json")
 
+    import json
+    with open(source_path) as f:
+        translated = json.load(f)
+        
+    unique_speakers = sorted(set(seg.get("speaker", "SPEAKER_00") for seg in translated.get("segments", [])))
+    voice_map = {
+        spk: resolve_speaker_wav(settings.speakers_dir, "es", spk)
+        for spk in unique_speakers
+    }
+
     await _run_in_threadpool(
-        None, svc.text_file_to_speech, source_path, str(audio_dir), alignment=alignment, speaker_wav=speaker_wav
+        None, svc.text_file_to_speech, source_path, str(audio_dir), alignment=alignment, speaker_wav=speaker_wav, voice_map=voice_map
     )
 
     return {
